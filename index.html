@@ -1,0 +1,438 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8"/>
+<title>vroom vromm l'avion</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<style>
+  html,body{height:100%;margin:0;background:linear-gradient(#071029,#001f2f);overflow:hidden;font-family:Inter,system-ui,Arial;}
+  #hud{position:fixed;left:12px;top:12px;background:rgba(0,0,0,0.36);padding:10px;border-radius:10px;color:#fff;z-index:20;backdrop-filter:blur(4px);font-size:13px;}
+  #msg{position:fixed;left:50%;top:12px;transform:translateX(-50%);background:rgba(255,50,50,0.12);padding:8px 12px;border-radius:8px;display:none;color:#fff;z-index:20}
+  #controls{position:fixed;left:12px;bottom:12px;background:rgba(0,0,0,0.32);padding:8px;border-radius:8px;font-size:13px;color:#fff;z-index:20}
+  #debug{position:fixed;right:12px;top:12px;color:#fff;opacity:0.8;z-index:20;font-size:13px;text-align:right;}
+  canvas{display:block}
+</style>
+</head>
+<body>
+<div id="hud">
+  Distance: <span id="score">0</span> — Vitesse: <span id="speed">0</span><br/>
+  Altitude: <span id="alt">0</span>
+</div>
+<div id="msg"></div>
+<div id="controls">Contrôles : A/D (ou Q/D) = roulis, W/S (ou Z/S) = tangage, flèches OK, R = recommencer</div>
+<div id="debug">Chunks: <span id="chunkCount">0</span> — Objects: <span id="objCount">0</span></div>
+
+<script src="https://cdn.jsdelivr.net/npm/three@0.158.0/build/three.min.js"></script>
+<script>
+/* ======================================================
+   CONFIGURABLE CONSTANTS (modifie ici pour varier l'effet)
+   ====================================================== */
+const CHUNK_SIZE = 240;         // largeur/hauteur d'un chunk (un carré CHUNK_SIZE x CHUNK_SIZE)
+const CHUNK_RADIUS = 3;         // nombre de chunks autour de l'avion (rayon)
+const TERRAIN_SUBDIV_X = 48;    // subdiv pour le plan (x)
+const TERRAIN_SUBDIV_Z = 24;    // subdiv pour le plan (z)
+const FORWARD_SPEED = 90;       // vitesse constante
+const MAX_RATE = 2.0;           // vitesse angulaire (rad/s)
+const PILLAR_DENSITY = 0.0022;  // probabilité par grille de génération de pilier (ajuste verticalité)
+const MAX_PILLAR_HEIGHT = 320;  // hauteur max d'un pilier
+const FLOAT_ISLAND_CHANCE = 0.54; // chance par chunk d'avoir îles flottantes
+const CLEARANCE = 2.5;          // hauteur de sécurité avant collision sol
+const PERFORMANCE_CAP_CHUNKS = 200; // safety cap
+
+/* ======================================================
+   SETUP THREE.JS
+   ====================================================== */
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0x001226, 0.00055);
+
+const camera = new THREE.PerspectiveCamera(64, innerWidth/innerHeight, 0.1, 8000);
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+document.body.appendChild(renderer.domElement);
+
+scene.add(new THREE.AmbientLight(0xffffff, 0.55));
+const sun = new THREE.DirectionalLight(0xfff6d8, 0.95);
+sun.position.set(400,700,300);
+scene.add(sun);
+
+const skyGeo = new THREE.SphereGeometry(6000, 32, 16);
+const skyMat = new THREE.MeshBasicMaterial({color:0x0a2740, side: THREE.BackSide});
+const sky = new THREE.Mesh(skyGeo, skyMat);
+scene.add(sky);
+
+/* ======================================================
+   AVION (simple mais pivot correct)
+   ====================================================== */
+const ship = new THREE.Group();
+{
+  const fuselage = new THREE.Mesh(new THREE.BoxGeometry(1.2,0.6,2.2), new THREE.MeshStandardMaterial({color:0xff4444, metalness:0.2, roughness:0.6}));
+  ship.add(fuselage);
+  const wings = new THREE.Mesh(new THREE.BoxGeometry(3.6,0.12,0.7), new THREE.MeshStandardMaterial({color:0xe6e6e6}));
+  wings.position.set(0,0,0);
+  ship.add(wings);
+  const tail = new THREE.Mesh(new THREE.BoxGeometry(0.5,0.9,0.12), new THREE.MeshStandardMaterial({color:0xcc3333}));
+  tail.position.set(0,0.45,-1.0);
+  ship.add(tail);
+}
+scene.add(ship);
+ship.position.set(0, 150, 0);
+camera.position.copy(ship.position).add(new THREE.Vector3(0,12,30));
+camera.lookAt(ship.position);
+
+/* ======================================================
+   INPUTS
+   ====================================================== */
+let rollInput = 0, pitchInput = 0;
+let rollRate = 0, pitchRate = 0;
+window.addEventListener('keydown', (e)=>{
+  const k = (e.key || '').toLowerCase();
+  if(k === 'q' || k === 'a' || e.key === 'ArrowLeft') rollInput = 1;
+  else if(k === 'd' || e.key === 'ArrowRight') rollInput = -1;
+  if(k === 'z' || k === 'w' || e.key === 'ArrowUp') pitchInput = 1;
+  else if(k === 's' || e.key === 'ArrowDown') pitchInput = -1;
+  if(k === 'r') resetGame();
+});
+window.addEventListener('keyup', (e)=>{
+  const k = (e.key || '').toLowerCase();
+  if(['q','a','d','arrowleft','arrowright'].includes(k)) rollInput = 0;
+  if(['z','w','s','arrowup','arrowdown'].includes(k)) pitchInput = 0;
+});
+
+/* ======================================================
+   BRUIT (FBM) - déterministe et rapide
+   ====================================================== */
+function hash(x,y){
+  let n = x * 374761393 + y * 668265263;
+  n = (n ^ (n >> 13)) * 1274126177;
+  n = (n ^ (n >> 16));
+  return (n >>> 0) / 4294967296;
+}
+function lerp(a,b,t){ return a + (b-a) * t; }
+function smoothstep(t){ return t*t*(3-2*t); }
+function noise2(x,z){
+  const ix = Math.floor(x), iz = Math.floor(z);
+  const fx = x - ix, fz = z - iz;
+  const a = hash(ix, iz);
+  const b = hash(ix+1, iz);
+  const c = hash(ix, iz+1);
+  const d = hash(ix+1, iz+1);
+  const u = smoothstep(fx), v = smoothstep(fz);
+  return lerp(lerp(a,b,u), lerp(c,d,u), v);
+}
+function fbm(x,z){
+  let sum=0, amp=1, freq=0.045;
+  for(let i=0;i<5;i++){
+    sum += noise2(x*freq, z*freq) * amp;
+    freq *= 2;
+    amp *= 0.56;
+  }
+  return sum;
+}
+function terrainHeight(x,z){
+  // base hills + detail + sinusoidal canyon
+  const h = fbm(x+1000,z+1000) * 120;
+  const d = fbm(x*3,z*3) * 40;
+  const canyon = Math.sin((z + x*0.2) * 0.008) * 40;
+  return h + d + canyon;
+}
+
+/* ======================================================
+   CHUNKS: Map key = "cx,cz"
+   chaque chunk créé est ajouté à sceneGroup pour easy cleanup
+   ====================================================== */
+const worldGroup = new THREE.Group();
+scene.add(worldGroup);
+const chunks = new Map(); // key -> {mesh, instPillars, floats, cx, cz}
+let lastChunkCenter = {cx: null, cz: null};
+
+function chunkKey(cx, cz){ return cx + ',' + cz; }
+
+/* create a floating island (simple) */
+function createFloatingIsland(cx, cz, localX, localZ){
+  const g = new THREE.Group();
+  const worldX = cx*CHUNK_SIZE + localX;
+  const worldZ = cz*CHUNK_SIZE + localZ;
+  
+  // Altitude avec grosse variation
+  const minAltitude = MAX_PILLAR_HEIGHT + 60;
+  const maxAltitude = MAX_PILLAR_HEIGHT + 280;
+  const altitude = THREE.MathUtils.randFloat(minAltitude, maxAltitude);
+
+  const height = 26 + Math.random()*80;
+
+  // Base de l'île (pointe vers le bas)
+  const base = new THREE.Mesh(
+    new THREE.ConeGeometry(18 + Math.random()*40, height, 12),
+    new THREE.MeshStandardMaterial({color:0x6b4f3a, roughness:0.95})
+  );
+  base.rotation.x = Math.PI; // pointe vers le bas
+  base.position.set(worldX, altitude, worldZ);
+  g.add(base);
+
+  // Plateau
+  const plateau = new THREE.Mesh(
+    new THREE.SphereGeometry(10 + Math.random()*12, 8,8),
+    new THREE.MeshStandardMaterial({color:0x2c7a44})
+  );
+  plateau.position.set(worldX, altitude + height*0.5 - 4, worldZ);
+  g.add(plateau);
+
+  // Arbre
+  const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.7,0.7,6), new THREE.MeshStandardMaterial({color:0x6b4f3a}));
+  trunk.position.set(worldX+6, plateau.position.y + 4, worldZ+4);
+  g.add(trunk);
+  const crown = new THREE.Mesh(new THREE.ConeGeometry(3.6,7,8), new THREE.MeshStandardMaterial({color:0x1f7b3a}));
+  crown.position.set(worldX+6, plateau.position.y + 7, worldZ+4);
+  g.add(crown);
+
+  return g;
+}
+
+/* generate a chunk at chunk coordinates (cx, cz) */
+function generateChunk(cx, cz){
+  const key = chunkKey(cx, cz);
+  if(chunks.has(key)) return;
+  if(chunks.size > PERFORMANCE_CAP_CHUNKS) return; // safety: don't explode
+
+  // geometry (plane) centered on chunk
+  const geom = new THREE.PlaneGeometry(CHUNK_SIZE, CHUNK_SIZE, TERRAIN_SUBDIV_X, TERRAIN_SUBDIV_Z);
+  geom.rotateX(-Math.PI/2);
+
+  const pos = geom.attributes.position;
+  for(let i=0;i<pos.count;i++){
+    const vx = pos.getX(i) + cx*CHUNK_SIZE;
+    const vz = pos.getZ(i) + cz*CHUNK_SIZE;
+    const h = terrainHeight(vx, vz);
+    pos.setY(i, h);
+  }
+  geom.computeVertexNormals();
+
+  // color attribute based on height
+  const colors = new Float32Array(pos.count * 3);
+  for(let i=0;i<pos.count;i++){
+    const y = pos.getY(i);
+    let color;
+    if(y < 20) color = new THREE.Color(0x2a7a4a);
+    else if(y < 60) color = new THREE.Color(0x7b6b3a);
+    else color = new THREE.Color(0x7e7e85);
+    colors[i*3] = color.r; colors[i*3+1] = color.g; colors[i*3+2] = color.b;
+  }
+  geom.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+
+  const mat = new THREE.MeshStandardMaterial({vertexColors:true, roughness:0.92, metalness:0});
+  const mesh = new THREE.Mesh(geom, mat);
+  // position the mesh so the plane's coordinates align (plane is centered on origin)
+  mesh.position.set(cx*CHUNK_SIZE + CHUNK_SIZE/2, 0, cz*CHUNK_SIZE + CHUNK_SIZE/2);
+  mesh.receiveShadow = true;
+  worldGroup.add(mesh);
+
+  // PILIERS: use InstancedMesh for performance
+  // create a coarse grid and spawn pillars by probability
+  const pillarGeo = new THREE.BoxGeometry(1,1,1);
+  const pillarMat = new THREE.MeshStandardMaterial({color:0x8e7b64, roughness:0.85});
+  // estimate count (safety)
+  const estimate = Math.max(6, Math.floor((CHUNK_SIZE*CHUNK_SIZE) * PILLAR_DENSITY));
+  const inst = new THREE.InstancedMesh(pillarGeo, pillarMat, estimate);
+  inst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  let pi = 0;
+
+  const step = 8; // grid spacing for pillar checks (coarse)
+  for(let lx = 0; lx < CHUNK_SIZE; lx += step){
+    for(let lz = 0; lz < CHUNK_SIZE; lz += step){
+      if(Math.random() > PILLAR_DENSITY) continue;
+      // world coords of sample point
+      const wx = cx*CHUNK_SIZE + (lx - CHUNK_SIZE/2) + (Math.random()-0.5)*4;
+      const wz = cz*CHUNK_SIZE + (lz - CHUNK_SIZE/2) + (Math.random()-0.5)*4;
+      const base = terrainHeight(wx, wz) + 2;
+      const h = Math.max(10, Math.floor((fbm(wx*1.2, wz*1.2)) * MAX_PILLAR_HEIGHT * (0.5 + Math.random())));
+      const scaleX = 6 + Math.random()*6;
+      const scaleZ = 6 + Math.random()*6;
+      const m = new THREE.Matrix4();
+      m.compose(
+        new THREE.Vector3(wx, base + h*0.5, wz),
+        new THREE.Quaternion(),
+        new THREE.Vector3(scaleX, h, scaleZ)
+      );
+      inst.setMatrixAt(pi, m);
+      pi++;
+      if(pi >= estimate-1) break;
+    }
+    if(pi >= estimate-1) break;
+  }
+  inst.count = pi;
+  inst.visible = pi > 0;
+  worldGroup.add(inst);
+
+  // floating islands (occasionnel)
+  const floatsGroup = new THREE.Group();
+  if(Math.random() < FLOAT_ISLAND_CHANCE){
+    const n = 1 + Math.floor(Math.random()*3);
+    for(let i=0;i<n;i++){
+      const lx = (Math.random() - 0.5) * CHUNK_SIZE;
+      const lz = (Math.random() - 0.5) * CHUNK_SIZE;
+      const island = createFloatingIsland(cx, cz, lx + CHUNK_SIZE/2, lz + CHUNK_SIZE/2);
+      floatsGroup.add(island);
+    }
+  }
+  if(floatsGroup.children.length > 0) worldGroup.add(floatsGroup);
+
+  chunks.set(key, {mesh, instPillars: inst, floats: floatsGroup, cx, cz});
+}
+
+/* remove distant chunks */
+function cleanupChunks(cx, cz){
+  const removeKeys = [];
+  for(const [key, ch] of chunks.entries()){
+    const [gx, gz] = key.split(',').map(Number);
+    if(Math.abs(gx - cx) > CHUNK_RADIUS + 1 || Math.abs(gz - cz) > CHUNK_RADIUS + 1){
+      removeKeys.push(key);
+    }
+  }
+  for(const k of removeKeys){
+    const ch = chunks.get(k);
+    try{
+      if(ch.mesh){ worldGroup.remove(ch.mesh); ch.mesh.geometry.dispose(); ch.mesh.material.dispose(); }
+      if(ch.instPillars){ worldGroup.remove(ch.instPillars); ch.instPillars.geometry.dispose(); ch.instPillars.material.dispose(); }
+      if(ch.floats){ worldGroup.remove(ch.floats); /* children will be GC'd */ }
+    }catch(e){}
+    chunks.delete(k);
+  }
+}
+
+/* update around the ship position: generate needed chunks */
+function updateChunksAroundShip(){
+  const cx = Math.floor(ship.position.x / CHUNK_SIZE);
+  const cz = Math.floor(ship.position.z / CHUNK_SIZE);
+  // avoid doing expensive generate every frame if we haven't moved to a new chunk
+  if(lastChunkCenter.cx === cx && lastChunkCenter.cz === cz) return;
+  lastChunkCenter.cx = cx; lastChunkCenter.cz = cz;
+
+  // generate rings of chunks in the square radius
+  for(let x = cx - CHUNK_RADIUS; x <= cx + CHUNK_RADIUS; x++){
+    for(let z = cz - CHUNK_RADIUS; z <= cz + CHUNK_RADIUS; z++){
+      generateChunk(x, z);
+    }
+  }
+  // cleanup old chunks
+  cleanupChunks(cx, cz);
+
+  // update HUD debug
+  document.getElementById('chunkCount').innerText = chunks.size;
+  // objects approximate: instanced counts + floats + mesh count
+  let objCount = 0;
+  chunks.forEach(ch => { if(ch.instPillars) objCount += ch.instPillars.count; if(ch.floats) objCount += ch.floats.children.length; objCount += 1; });
+  document.getElementById('objCount').innerText = objCount;
+}
+
+/* ======================================================
+   SAMPLE TERRAIN HEIGHT (deterministic)
+   ====================================================== */
+function sampleTerrainHeightAt(x,z){
+  return terrainHeight(x,z);
+}
+
+/* ======================================================
+   GAME STATE / COLLISIONS
+   ====================================================== */
+let running = true;
+let distance = 0;
+let lastTime = performance.now();
+
+function resetGame(){
+  ship.position.set(0,150,0);
+  ship.quaternion.identity();
+  rollRate = pitchRate = 0;
+  // remove all chunks
+  for(const [k,ch] of chunks.entries()){
+    try{
+      if(ch.mesh){ worldGroup.remove(ch.mesh); ch.mesh.geometry.dispose(); ch.mesh.material.dispose(); }
+      if(ch.instPillars){ worldGroup.remove(ch.instPillars); ch.instPillars.geometry.dispose(); ch.instPillars.material.dispose(); }
+      if(ch.floats) worldGroup.remove(ch.floats);
+    }catch(e){}
+    chunks.delete(k);
+  }
+  // pre-generate around start
+  updateChunksAroundShip();
+  running = true;
+  distance = 0;
+  document.getElementById('msg').style.display = 'none';
+}
+
+/* ======================================================
+   ANIMATION LOOP
+   ====================================================== */
+function loop(now){
+  const dt = Math.min(0.05, (now - lastTime)/1000);
+  lastTime = now;
+
+  if(running){
+    // smooth input rates
+    rollRate = THREE.MathUtils.lerp(rollRate, rollInput * MAX_RATE, Math.min(1, 12 * dt));
+    if(rollInput === 0) rollRate = THREE.MathUtils.lerp(rollRate, 0, 10 * dt);
+    pitchRate = THREE.MathUtils.lerp(pitchRate, pitchInput * MAX_RATE, Math.min(1, 12 * dt));
+    if(pitchInput === 0) pitchRate = THREE.MathUtils.lerp(pitchRate, 0, 10 * dt);
+
+    // rotate ship: roulis around local -Z, pitch around X
+    ship.rotateOnAxis(new THREE.Vector3(0,0,-1), rollRate * dt);
+    ship.rotateOnAxis(new THREE.Vector3(1,0,0), pitchRate * dt);
+
+    // forward movement in local -Z
+    const forward = new THREE.Vector3(0,0,-1).applyQuaternion(ship.quaternion);
+    ship.position.addScaledVector(forward, FORWARD_SPEED * dt);
+
+    // camera follow (no roll)
+    const camOffsetLocal = new THREE.Vector3(0, 12, 30).applyQuaternion(ship.quaternion);
+    const desiredCam = ship.position.clone().add(camOffsetLocal);
+    camera.position.lerp(desiredCam, 8 * dt);
+    const lookAt = ship.position.clone().add(forward.clone().multiplyScalar(28));
+    camera.up.set(0,1,0);
+    camera.lookAt(lookAt);
+
+    // update chunks if we moved chunk
+    updateChunksAroundShip();
+
+    // update HUD
+    distance += FORWARD_SPEED * dt;
+    document.getElementById('score').innerText = Math.floor(distance);
+    document.getElementById('speed').innerText = Math.round(FORWARD_SPEED);
+    document.getElementById('alt').innerText = Math.round(ship.position.y);
+
+    // collision with terrain
+    const gH = sampleTerrainHeightAt(ship.position.x, ship.position.z);
+    if(ship.position.y < gH + CLEARANCE){
+      running = false;
+      const msg = document.getElementById('msg');
+      msg.style.display = 'block';
+      msg.innerText = 'Touché le sol ! Distance: ' + Math.floor(distance) + ' — R pour recommencer.';
+    }
+
+    // gentle sky rotation
+    sky.rotation.y += 0.002 * dt;
+  }
+
+  renderer.render(scene, camera);
+  requestAnimationFrame(loop);
+}
+
+/* initial chunk generation then start loop */
+updateChunksAroundShip();
+requestAnimationFrame(loop);
+
+/* ======================================================
+   RESIZE HANDLER
+   ====================================================== */
+window.addEventListener('resize', ()=>{
+  camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+/* ======================================================
+   QUICK TWEAK HELP (toujours accessible dans le code)
+   - Augmenter PILLAR_DENSITY (plus de tours)
+   - Augmenter MAX_PILLAR_HEIGHT (plus de verticalité)
+   - Augmenter CHUNK_RADIUS (génère plus loin mais plus lourd)
+   ====================================================== */
+</script>
+</body>
+</html>
